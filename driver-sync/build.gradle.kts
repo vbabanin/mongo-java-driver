@@ -42,6 +42,7 @@ dependencies {
 
     // lambda testing
     testImplementation(libs.aws.lambda.core)
+    testImplementation(libs.bundles.netty)
 
     // Tracing testing
     testImplementation(platform(libs.micrometer.tracing.integration.test.bom))

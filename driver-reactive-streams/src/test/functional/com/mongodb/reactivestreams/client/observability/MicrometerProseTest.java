@@ -38,4 +38,18 @@ public class MicrometerProseTest extends AbstractMicrometerProseTest {
         body.run();
         session.commitTransaction();
     }
+
+    @Override
+    protected boolean observesCallingThreadState() {
+        // the sync driver executes operations on the calling thread, where these tests observe the thread-local
+        // and pool state; the reactive driver opens scopes (and so throws) on its async work-manager and
+        // event-loop threads, where neither is observable from the calling thread
+        return false;
+    }
+
+    @Override
+    protected boolean runsTransportThreadScopeLeakCheck() {
+        // only the reactive driver completes commands on the transport event loop
+        return true;
+    }
 }

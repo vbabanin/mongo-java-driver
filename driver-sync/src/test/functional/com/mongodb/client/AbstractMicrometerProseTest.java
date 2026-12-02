@@ -19,6 +19,15 @@ package com.mongodb.client;
 import com.mongodb.AuthenticationMechanism;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoCredential;
+import com.mongodb.connection.TransportSettings;
+import com.mongodb.event.ConnectionCheckedInEvent;
+import com.mongodb.event.ConnectionCheckedOutEvent;
+import com.mongodb.event.ConnectionClosedEvent;
+import com.mongodb.event.ConnectionCreatedEvent;
+import com.mongodb.internal.connection.TestCommandListener;
+import com.mongodb.internal.connection.TestConnectionPoolListener;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.nio.NioEventLoopGroup;
 import com.mongodb.MongoException;
 import com.mongodb.MongoTimeoutException;
 import com.mongodb.ServerAddress;
@@ -37,6 +46,7 @@ import com.mongodb.connection.ClusterSettings;
 import com.mongodb.observability.micrometer.MicrometerObservabilitySettings;
 import io.micrometer.common.KeyValues;
 import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationHandler;
 import io.micrometer.observation.ObservationConvention;
 import io.micrometer.observation.ObservationRegistry;
 import io.micrometer.tracing.exporter.FinishedSpan;
@@ -61,6 +71,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static com.mongodb.ClusterFixture.getCredential;
@@ -79,6 +91,7 @@ import static java.util.Collections.singletonList;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -625,6 +638,230 @@ public abstract class AbstractMicrometerProseTest {
 
     // Tests 14 and 15 apply only to driver-managed log output and are not applicable to Java: the driver logs through SLF4J and
     // has no driver-managed log destinations. The reactive subclass runs Tests 10 to 13 as the asynchronous API.
+
+    /**
+     * Whether the throwing-observation-handler tests below run against this driver. They assert thread-local and
+     * pool state on the calling thread; the sync driver executes operations there, while the reactive driver opens
+     * scopes (and so throws) on its async work-manager and event-loop threads, where neither is observable from
+     * the calling thread. The reactive subclass overrides this to skip them.
+     */
+    protected boolean observesCallingThreadState() {
+        return true;
+    }
+
+    /**
+     * Not a numbered spec prose test: the required behaviour when a misbehaving application {@link ObservationHandler}
+     * throws from {@code onScopeOpened}. Micrometer's {@code Observation.openScope()} switches the registry's current
+     * scope *before* notifying handlers, and notifies them without guarding against exceptions, so a failed open
+     * leaves no scope to close while the thread's current observation is already switched to the span being opened.
+     * The operation must fail fast with the handler's exception, the thread must not be left stuck on the operation
+     * span, and the next operation must run untainted by it: Micrometer derives a new observation's parent from the
+     * current one, so a dangling span would become the parent of every later span on the thread.
+     */
+    @DisplayName("A throwing application observation handler fails the operation without sticking the current span")
+    @Test
+    void testThrowingObservationHandlerDoesNotStickCurrentSpan() {
+        assumeTrue(observesCallingThreadState());
+        AtomicInteger scopeOpenings = new AtomicInteger();
+        observationRegistry.observationConfig().observationHandler(new ObservationHandler<Observation.Context>() {
+            @Override
+            public boolean supportsContext(final Observation.Context context) {
+                // supportsContext runs at observation construction, before the driver sets the command name on
+                // the context, so the observation type is the only reliable discriminator
+                return context instanceof MongodbObservationContext
+                        && ((MongodbObservationContext) context).getObservationType() == MongodbObservation.MONGODB_OPERATION;
+            }
+
+            @Override
+            public void onScopeOpened(final Observation.Context context) {
+                if (scopeOpenings.incrementAndGet() == 1) {
+                    throw new RuntimeException("thrown from onScopeOpened");
+                }
+            }
+        });
+
+        // runs on a dedicated thread: the OTel context storage is global per-thread state, so a failure here
+        // must not poison every subsequent test on the JUnit thread
+        runOnDedicatedThread("span-leak-check", () -> {
+            try (MongoClient client = createMongoClient(tracedSettings("otel-log-throwing-handler"))) {
+                MongoCollection<Document> collection = client.getDatabase(getDefaultDatabaseName()).getCollection("test");
+                assertThrows(RuntimeException.class, () -> collection.insertOne(new Document("x", 1)),
+                        "the first operation must fail fast with the handler's exception");
+
+                // the next operation must run untainted by the first operation's span
+                collection.insertOne(new Document("x", 2));
+
+                List<FinishedSpan> operations = inMemoryOtel.getFinishedSpans().stream()
+                        .filter(s -> s.getName().equals(operationSpanName("insert")))
+                        .collect(Collectors.toList());
+                assertEquals(2, operations.size(), "the failed and the succeeding operation spans must both be exported");
+                // the extra span on the succeeding operation, if any, is the failed operation's dangling span:
+                // identify it by span id rather than only detecting that some parent exists
+                assertNotEquals(operations.get(0).getSpanId(), operations.get(1).getParentId(),
+                        "the succeeding operation's span must not nest under the failed operation's dangling span");
+                assertNull(operations.get(1).getParentId(),
+                        "the succeeding operation's span must not have any parent: no extra span may be included in it");
+                assertNull(observationRegistry.getCurrentObservation(),
+                        "the failed scope opening must not leave the thread stuck on the operation span");
+            }
+        });
+    }
+
+    /**
+     * Not a numbered spec prose test: the required behaviour when a misbehaving application {@link ObservationHandler}
+     * throws from {@code onScopeOpened} at the pool's check-in emission site. The scope for the "Connection checked
+     * in" message is opened inside {@code PooledConnection.close()}; the operations fail fast with the handler's
+     * exception, but the throw must not abort {@code close()}: every connection is still checked back in and a
+     * single connection is created and reused - no leak. An aborted check-in would leak the connection: nothing is
+     * ever checked back in or closed, and every operation creates a new connection.
+     */
+    @DisplayName("A throwing application observation handler at connection check-in must not leak the connection")
+    @Test
+    void testThrowingObservationHandlerAtConnectionCheckedInMustNotLeakConnection() {
+        assumeTrue(observesCallingThreadState());
+        observationRegistry.observationConfig().observationHandler(new ObservationHandler<Observation.Context>() {
+            @Override
+            public boolean supportsContext(final Observation.Context context) {
+                return context instanceof MongodbObservationContext
+                        && ((MongodbObservationContext) context).getObservationType() == MongodbObservation.MONGODB_OPERATION;
+            }
+
+            @Override
+            public void onScopeOpened(final Observation.Context context) {
+                // throw only for the "Connection checked in" emission: its scope is opened from
+                // Span.runInScope <- connectionCheckedIn <- PooledConnection.close
+                for (StackTraceElement element : Thread.currentThread().getStackTrace()) {
+                    if (element.getMethodName().equals("connectionCheckedIn")) {
+                        throw new RuntimeException("thrown from onScopeOpened at connection check-in");
+                    }
+                }
+            }
+        });
+
+        TestConnectionPoolListener poolListener = new TestConnectionPoolListener(asList("connectionCreatedEvent",
+                "connectionCheckedOutEvent", "connectionCheckedInEvent", "connectionClosedEvent"));
+        MongoClientSettings settings = MongoClientSettings.builder(tracedSettings("otel-log-throwing-handler-checkin"))
+                .applyToConnectionPoolSettings(b -> b.addConnectionPoolListener(poolListener))
+                .build();
+        // runs on a dedicated thread: the OTel context storage is global per-thread state, so a failure here
+        // must not poison every subsequent test on the JUnit thread
+        runOnDedicatedThread("connection-leak-check", () -> {
+            // the interceptor force-enables structured logging, so the check-in emission (and its scope opening) runs
+            try (SpanRecordingInterceptor logs = new SpanRecordingInterceptor("otel-log-throwing-handler-checkin", inMemoryOtel.getTracer());
+                 MongoClient client = createMongoClient(settings)) {
+                MongoCollection<Document> collection = client.getDatabase(getDefaultDatabaseName()).getCollection("test");
+                for (int i = 0; i < 2; i++) {
+                    assertThrows(RuntimeException.class, () -> collection.insertOne(new Document("x", 1)),
+                            "each operation must fail fast with the handler's exception");
+                }
+                assertEquals(2, poolListener.countEvents(ConnectionCheckedOutEvent.class), "each operation must check a connection out");
+                assertEquals(1, poolListener.countEvents(ConnectionCreatedEvent.class),
+                        "one connection must be created and reused: no leak");
+                assertEquals(2, poolListener.countEvents(ConnectionCheckedInEvent.class),
+                        "every connection must be checked back in: the failed emission must not abort close()");
+                assertEquals(0, poolListener.countEvents(ConnectionClosedEvent.class),
+                        "the reused connection must not be closed before the client is closed");
+            }
+        });
+    }
+
+    /**
+     * Whether the transport-thread scope-leak test below runs against this driver. The test drives the
+     * asynchronous transport, so only the reactive driver (through the sync adapter) runs it; the sync driver's
+     * streams never complete on a transport event loop.
+     */
+    protected boolean runsTransportThreadScopeLeakCheck() {
+        return false;
+    }
+
+    /**
+     * Not a numbered spec prose test: the required behaviour on the driver's shared transport threads when a
+     * misbehaving application {@link ObservationHandler} throws from {@code onScopeOpened} at a command event.
+     * The per-event scopes opened by {@code TracingScopedCommandEventSender} are the outermost scopes on those
+     * threads, so a failed open there has no enclosing scope that could ever restore the thread: the thread's
+     * current observation stays stuck on the failed command's span, and every later command event on that thread
+     * opens and closes its scopes on top of the dead span. Runs with a single-threaded transport event loop, so
+     * both commands complete on the same thread and a task submitted to that loop observes its thread state
+     * directly.
+     */
+    @DisplayName("A throwing observation handler at a command event must not stick the transport thread's span")
+    @Test
+    void testThrowingObservationHandlerDoesNotStickTransportThread() throws Exception {
+        assumeTrue(runsTransportThreadScopeLeakCheck());
+        AtomicInteger succeededEventScopes = new AtomicInteger();
+        observationRegistry.observationConfig().observationHandler(new ObservationHandler<Observation.Context>() {
+            @Override
+            public boolean supportsContext(final Observation.Context context) {
+                return context instanceof MongodbObservationContext
+                        && ((MongodbObservationContext) context).getObservationType() == MongodbObservation.MONGODB_COMMAND;
+            }
+
+            @Override
+            public void onScopeOpened(final Observation.Context context) {
+                // throw only for the first command's succeeded event, so the second command completes
+                for (StackTraceElement element : Thread.currentThread().getStackTrace()) {
+                    if (element.getMethodName().equals("sendSucceededEvent")) {
+                        if (succeededEventScopes.incrementAndGet() == 1) {
+                            throw new RuntimeException("thrown from onScopeOpened at a command succeeded event");
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        EventLoopGroup eventLoopGroup = new NioEventLoopGroup(1);
+        try {
+            // a registered command listener makes the asynchronous path open the command span's scope around each event
+            MongoClientSettings settings = MongoClientSettings.builder(tracedSettings("otel-log-eventloop-leak"))
+                    .transportSettings(TransportSettings.nettyBuilder().eventLoopGroup(eventLoopGroup).build())
+                    .addCommandListener(new TestCommandListener())
+                    .build();
+            try (MongoClient client = createMongoClient(settings)) {
+                MongoCollection<Document> collection = client.getDatabase(getDefaultDatabaseName()).getCollection("test");
+                assertThrows(RuntimeException.class, () -> collection.insertOne(new Document("x", 1)),
+                        "the first command must fail with the handler's exception");
+
+                // the next command must run untainted by the first command's span
+                collection.insertOne(new Document("x", 2));
+
+                List<FinishedSpan> commandSpans = inMemoryOtel.getFinishedSpans().stream()
+                        .filter(s -> s.getName().equals("insert"))
+                        .collect(Collectors.toList());
+                assertEquals(2, commandSpans.size(), "the failed and the succeeding command spans must both be exported");
+                assertNotEquals(commandSpans.get(0).getSpanId(), commandSpans.get(1).getParentId(),
+                        "the succeeding command's span must not nest under the failed command's span");
+            }
+        } finally {
+            eventLoopGroup.shutdownGracefully(0, 1, TimeUnit.SECONDS).await(1, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * Runs the check body on a dedicated thread and rethrows its failure, isolating any leaked span state from
+     * the JUnit thread (the OTel context storage is global per-thread state).
+     */
+    private static void runOnDedicatedThread(final String name, final Runnable body) {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread thread = new Thread(() -> {
+            try {
+                body.run();
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        }, name);
+        thread.start();
+        try {
+            thread.join(TimeUnit.MINUTES.toMillis(1));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        }
+        assertFalse(thread.isAlive(), "the check must finish within a minute");
+        if (failure.get() != null) {
+            throw new AssertionError(failure.get());
+        }
+    }
 
     /**
      * Runs {@code body} in a transaction on {@code session}, as the spec's {@code withTransaction} step requires.

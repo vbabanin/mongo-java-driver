@@ -52,6 +52,7 @@ dependencies {
     // Tracing testing
     testImplementation(platform(libs.micrometer.tracing.integration.test.bom))
     testImplementation(libs.micrometer.tracing.integration.test) { exclude(group = "org.junit.jupiter") }
+    testImplementation(libs.bundles.netty)
 }
 
 tasks.withType<Test> {
